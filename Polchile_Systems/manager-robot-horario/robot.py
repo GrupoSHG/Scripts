@@ -48,6 +48,8 @@ PANTALLAS = {
     "panel_remote_app":   (5, 322, 190, 340),
     "login_manager":      (252, 313, 345, 355),   # etiquetas del login (no dependen del foco)
     "menu_principal":     (0, 25, 170, 42),
+    "elegir_sucursal":    (236, 210, 380, 225),   # título "Por favor elija una Sucursal" (desde el 01/12/2026)
+    "clave_incorrecta":   (318, 298, 490, 313),   # "Esta Contraseña es incorrecta." tras el OK del login
     "menu_desplegado":    (130, 395, 260, 410),   # opción "Centro de Información" del menú Manager
     "centro_informacion": (15, 127, 600, 142),   # encabezados de la lista de informes
     "visor_consultas":    (240, 88, 410, 102),    # "Generar Comprobante  Agrupar"
@@ -86,6 +88,7 @@ LOGIN_USUARIO = (460, 369)
 CAJA_USUARIO = (349, 364, 470, 376)  # texto del campo Usuario (referencia: usuario_manager.png)
 LOGIN_CLAVE = (468, 417)
 LOGIN_OK = (485, 440)
+SUCURSAL_FILA = (427, 242)   # primera fila (POLCHILE SPA) del diálogo "Por favor elija una Sucursal"
 CAJA_CLAVE = (352, 410, 585, 425)  # campo Clave: se ven puntos cuando tiene texto
 CAJA_CENTRO = (700, 380, 900, 520)  # centro de la ventana principal: fondo azul, o gris si un aviso modal
                                     # (p. ej. "Feliz Cumpleaños") está encima y bloquea el menú
@@ -118,6 +121,10 @@ CIERRE_SESION_SI = (768, 502)
 
 class FalloRobot(Exception):
     pass
+
+
+class LoginRechazado(FalloRobot):
+    """Manager rechazó la clave: no se reintenta, para no bloquear la cuenta."""
 
 
 def log(msg):
@@ -247,9 +254,46 @@ class Sesion:
             self.captura("error_clave")
             raise FalloRobot("no se pudo escribir la clave de Manager")
         self.click(LOGIN_OK, 2)
-        self.esperar("menu_principal", 60)
+        self.esperar_menu_tras_login(60)
         self.m.wait_for_timeout(2000)
         self.cerrar_avisos()                     # p. ej. "Feliz Cumpleaños" tapa el menú al entrar
+
+    def esperar_menu_tras_login(self, timeout=60):
+        """Tras el OK del login se espera el menú principal, reaccionando a lo que Manager
+        muestre antes: desde el 01/12/2026 pide "Por favor elija una Sucursal" (con POLCHILE SPA
+        ya marcada, se acepta con Enter y, si no basta, con doble clic en la fila); y si la clave
+        es incorrecta se para sin reintentar (cada intento fallido acerca un bloqueo de la cuenta)."""
+        limite = time.time() + timeout
+        veces_sucursal = 0
+        while time.time() < limite:
+            if self.m.is_closed():
+                raise FalloRobot("la sesión remota se cerró esperando 'menu_principal'")
+            img = self.captura()
+            if self.calza("menu_principal", PANTALLAS["menu_principal"], img):
+                return
+            if self.calza("clave_incorrecta", PANTALLAS["clave_incorrecta"], img):
+                self.captura("error_clave_incorrecta")
+                raise LoginRechazado("Manager dice que la clave es incorrecta: no se reintenta "
+                                     "(revisar MANAGER_USUARIO / MANAGER_CLAVE y el usuario elegido en el login)")
+            if self.calza("elegir_sucursal", PANTALLAS["elegir_sucursal"], img):
+                veces_sucursal += 1
+                if veces_sucursal == 1:
+                    self.captura("elegir_sucursal")
+                if veces_sucursal <= 2:
+                    log("Manager pide sucursal: se acepta la marcada (POLCHILE SPA) con Enter")
+                    self.tecla("Enter", 3)
+                elif veces_sucursal <= 4:
+                    log("la sucursal sigue pendiente: doble clic en POLCHILE SPA")
+                    self.m.mouse.dblclick(*SUCURSAL_FILA)
+                    self.m.wait_for_timeout(3000)
+                else:
+                    self.captura("error_elegir_sucursal")
+                    raise FalloRobot("Manager pide sucursal y no se pudo elegir (ver error_elegir_sucursal.png)")
+                limite = max(limite, time.time() + 60)   # elegida la sucursal, Manager termina de entrar
+                continue
+            self.m.wait_for_timeout(1000)
+        self.captura("error_menu_principal")
+        raise FalloRobot(f"no apareció la pantalla 'menu_principal' en {timeout}s")
 
     def abrir_centro_informacion(self):
         for _ in range(4):
@@ -561,7 +605,7 @@ def descargar(visible=False, calibrar=False):
                         s.logoff()       # cerrar limpio: una sesión colgada corta la siguiente
                     if not s.m.is_closed():
                         s.m.close()
-                    if rendirse(intento):
+                    if isinstance(e, LoginRechazado) or rendirse(intento):
                         raise
                     log(f"se espera {ESPERA_ENTRE_INTENTOS} s antes de volver a entrar")
                     time.sleep(ESPERA_ENTRE_INTENTOS)
