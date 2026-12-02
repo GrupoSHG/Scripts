@@ -197,6 +197,11 @@ td.saved{background:rgba(140,217,64,.15)!important}
 .cfg-title{font-family:'Outfit',sans-serif;font-weight:600;font-size:14px;color:#e8f5ec}
 .cfg-close{background:transparent;border:none;color:#8aba96;font-size:18px;cursor:pointer;line-height:1;padding:0 4px}
 .cfg-close:hover{color:#fff}
+.traza{display:block;margin-top:2px;font-size:9px;line-height:1.2;color:var(--text3);white-space:nowrap;cursor:pointer;text-decoration:underline dotted}
+.traza:hover{color:var(--forest)}
+.hist-tabla{width:100%;border-collapse:collapse;font-size:11px}
+.hist-tabla th{text-align:left;padding:6px;border-bottom:2px solid var(--lime);color:var(--text3);font-size:9px;text-transform:uppercase;letter-spacing:.04em}
+.hist-tabla td{padding:6px;border-bottom:1px solid var(--border);vertical-align:top}
 .cfg-body{padding:1.25rem}
 .cfg-section{margin-bottom:1.5rem}
 .cfg-section-title{font-size:11px;font-weight:600;color:var(--text3);text-transform:uppercase;letter-spacing:.08em;margin-bottom:.75rem;padding-bottom:.5rem;border-bottom:0.5px solid var(--border)}
@@ -528,6 +533,16 @@ textarea.cotizar-input{resize:vertical;min-height:72px}
 </div>
 
 <!-- CONFIG PANEL -->
+<div class="cfg-overlay" id="histPagosOverlay" onclick="if(event.target===this)cerrarHistorialPagos()">
+  <div class="cfg-panel" style="max-width:640px">
+    <div class="cfg-header">
+      <span class="cfg-title" id="histPagosTitulo">🧾 Historial de pagos</span>
+      <button class="cfg-close" onclick="cerrarHistorialPagos()">✕</button>
+    </div>
+    <div class="cfg-body" id="histPagosBody"></div>
+  </div>
+</div>
+
 <div class="cfg-overlay" id="cfgOverlay">
   <div class="cfg-panel">
     <div class="cfg-header">
@@ -1459,6 +1474,42 @@ const concBadge=c=>{
   return`<span class="badge">${c}</span>`;
 };
 
+// ── TRAZABILIDAD DE PAGOS ──
+// Las columnas *_por / *_en las llena el trigger hea.fn_trazabilidad_pagos con el
+// usuario de la sesión; el sitio solo las muestra.
+const escHtml=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const usuarioCorto=e=>e?String(e).split('@')[0]:'';
+const fmtFechaHora=ts=>{
+  if(!ts)return'';
+  const d=new Date(ts);
+  if(isNaN(d))return'';
+  return d.toLocaleString('es-CL',{day:'2-digit',month:'2-digit',year:'2-digit',hour:'2-digit',minute:'2-digit'});
+};
+function trazaLinea(por,en,ot){
+  if(!por)return'';
+  const tip=escHtml('Marcado por '+por+(en?' el '+fmtFechaHora(en):'')+' · clic para ver el historial');
+  return`<span class="traza" title="${tip}" onclick="event.stopPropagation();verHistorialPagos(${Number(ot)})" ondblclick="event.stopPropagation()">${escHtml(usuarioCorto(por))} · ${escHtml(fmtFechaHora(en))}</span>`;
+}
+const CAMPOS_PAGO={anticipo:'Monto anticipo',fecha_anticipo:'F. anticipo',tipo_pago:'Tipo pago anticipo',conciliado:'Conciliado anticipo',saldo:'Monto saldo',fecha_saldo:'F. saldo',tipo_pago_s:'Tipo pago saldo',conciliado_saldo:'Conciliado saldo',pagado_100:'Pagado 100%'};
+function cerrarHistorialPagos(){document.getElementById('histPagosOverlay').classList.remove('visible');}
+async function verHistorialPagos(ot){
+  const ov=document.getElementById('histPagosOverlay');
+  const body=document.getElementById('histPagosBody');
+  document.getElementById('histPagosTitulo').textContent='🧾 Historial de pagos · OT-'+String(ot).padStart(5,'0');
+  body.innerHTML='<div style="font-size:11px;color:var(--text3)">Cargando…</div>';
+  ov.classList.add('visible');
+  const {data:rows,error}=await db.schema('hea').from('ots_historial_pagos')
+    .select('campo,valor_anterior,valor_nuevo,usuario_email,creado_en')
+    .eq('ot',Number(ot)).order('creado_en',{ascending:false}).limit(200);
+  if(error){body.innerHTML='<div style="font-size:11px;color:var(--red)">Error: '+escHtml(error.message)+'</div>';return;}
+  if(!rows||!rows.length){body.innerHTML='<div style="font-size:11px;color:var(--text3)">Sin cambios registrados (el historial parte el 02/12/2026).</div>';return;}
+  const money=['anticipo','saldo'];
+  const val=(c,v)=>v==null||v===''?'<span style="color:var(--border2)">—</span>':escHtml(money.includes(c)?'$'+Math.round(Number(v)).toLocaleString('es-CL'):v);
+  body.innerHTML=`<table class="hist-tabla"><thead><tr><th>Fecha</th><th>Usuario</th><th>Campo</th><th>Antes</th><th>Después</th></tr></thead><tbody>${
+    rows.map(r=>`<tr><td style="white-space:nowrap;font-family:'JetBrains Mono',monospace">${escHtml(fmtFechaHora(r.creado_en))}</td><td>${escHtml(r.usuario_email)}</td><td>${escHtml(CAMPOS_PAGO[r.campo]||r.campo)}</td><td>${val(r.campo,r.valor_anterior)}</td><td>${val(r.campo,r.valor_nuevo)}</td></tr>`).join('')
+  }</tbody></table>`;
+}
+
 function cellContent(field,row){
   const dash='<span style="color:var(--border2)">—</span>';
   switch(field){
@@ -1479,7 +1530,7 @@ function cellContent(field,row){
     case'situacion':return sitBadge(row.situacion);
     case'anticipo':return row.anticipo?`<span style="display:block;text-align:right;font-family:'JetBrains Mono',monospace;font-weight:500;color:var(--amber)">${'$'+Math.round(row.anticipo).toLocaleString('es-CL')}</span>`:dash;
     case'fecha_anticipo':return row.fecha_anticipo?`<span style="color:var(--text3);font-size:11px;font-family:'JetBrains Mono',monospace">${row.fecha_anticipo}</span>`:dash;
-    case'conciliado':return concBadge(row.conciliado);
+    case'conciliado':return concBadge(row.conciliado)+trazaLinea(row.conciliado_por,row.conciliado_en,row.ot);
     case'saldo':{
       const v = Number(row.venta) || 0;
       const a = Number(row.anticipo) || 0;
@@ -1488,9 +1539,9 @@ function cellContent(field,row){
       if(calcSaldo === 0) return dash;
       return `<span style="display:block;text-align:right;font-family:'JetBrains Mono',monospace;font-weight:600;color:var(--blue)">${'$'+Math.round(calcSaldo).toLocaleString('es-CL')}</span>`;
     }
-    case'fecha_saldo':return row.fecha_saldo?`<span style="color:var(--text3);font-size:11px;font-family:'JetBrains Mono',monospace">${row.fecha_saldo}</span>`:dash;
+    case'fecha_saldo':return (row.fecha_saldo?`<span style="color:var(--text3);font-size:11px;font-family:'JetBrains Mono',monospace">${row.fecha_saldo}</span>`:dash)+trazaLinea(row.pago_saldo_por,row.pago_saldo_en,row.ot);
     case'tipo_pago_s':return pagoBadge(row.tipo_pago_s);
-    case'conciliado_saldo':return concBadge(row.conciliado_saldo);
+    case'conciliado_saldo':return concBadge(row.conciliado_saldo)+trazaLinea(row.conciliado_saldo_por,row.conciliado_saldo_en,row.ot);
     case'pagado_100':{
       const venta = Number(row.venta) || 0;
       const ant = Number(row.anticipo) || 0;
@@ -1910,19 +1961,20 @@ function exportToExcel(){
   if(!data||!data.length){showToast('Sin datos para exportar');return;}
   showToast('Generando Excel…');
   const exportRows=filtered.length&&filtered.length<data.length?filtered:data;
-  const HEADERS=['Fecha','N° O/T','Tipo Doc','N° Boleta','N° Factura','RUT','Cliente','Monto OT','Situación','Monto Anticipo','F. Anticipo','Tipo Pago','Conc. Anticipo','Monto Saldo','F. Saldo','Conc. Saldo'];
-  const FIELDS_EXP=['fecha','ot','tipo_doc','boleta','factura','rut','cliente','venta','situacion','anticipo','fecha_anticipo','tipo_pago','conciliado','saldo','fecha_saldo','conciliado_saldo'];
+  const HEADERS=['Fecha','N° O/T','Tipo Doc','N° Boleta','N° Factura','RUT','Cliente','Monto OT','Situación','Monto Anticipo','F. Anticipo','Tipo Pago','Conc. Anticipo','Monto Saldo','F. Saldo','Conc. Saldo','Conc. Anticipo por','Conc. Anticipo el','Pago saldo registrado por','Pago saldo registrado el','Conc. Saldo por','Conc. Saldo el'];
+  const FIELDS_EXP=['fecha','ot','tipo_doc','boleta','factura','rut','cliente','venta','situacion','anticipo','fecha_anticipo','tipo_pago','conciliado','saldo','fecha_saldo','conciliado_saldo','conciliado_por','conciliado_en','pago_saldo_por','pago_saldo_en','conciliado_saldo_por','conciliado_saldo_en'];
   const wb=XLSX.utils.book_new();
   const wsData=[HEADERS];
   exportRows.forEach(r=>{
     wsData.push(FIELDS_EXP.map(f=>{
       if(f==='saldo'){const ant=Number(r.anticipo)||0;if(!ant)return'';return r.saldo?Number(r.saldo):(Number(r.venta)||0)-ant;}
       if(f==='venta'||f==='anticipo')return Number(r[f])||0;
+      if(f.endsWith('_en'))return fmtFechaHora(r[f]);
       return r[f]||'';
     }));
   });
   const ws=XLSX.utils.aoa_to_sheet(wsData);
-  ws['!cols']=[{wch:12},{wch:9},{wch:13},{wch:10},{wch:11},{wch:26},{wch:12},{wch:14},{wch:12},{wch:12},{wch:12},{wch:14},{wch:12},{wch:12},{wch:14}];
+  ws['!cols']=[{wch:12},{wch:9},{wch:13},{wch:10},{wch:11},{wch:26},{wch:12},{wch:14},{wch:12},{wch:12},{wch:12},{wch:14},{wch:12},{wch:12},{wch:14},{wch:24},{wch:16},{wch:24},{wch:16},{wch:24},{wch:16}];
   ws['!freeze']={xSplit:0,ySplit:1,topLeftCell:'A2',activePane:'bottomLeft',state:'frozen'};
   const range=XLSX.utils.decode_range(ws['!ref']);
   for(let R=range.s.r;R<=range.e.r;R++){
@@ -1985,7 +2037,7 @@ async function changeUserRole(uid, newRole){
 // más de 1000 OTs, hay que traerlas en páginas o se cortan silenciosamente.
 // La columna croquis (base64 de los dibujos) es muy pesada: traerla en el listado
 // provoca statement timeout (500) en Supabase. Se carga bajo demanda con ensureCroquis().
-const OTS_LIST_COLS = 'ot,fecha,tipo_doc,boleta,factura,rut,cliente,direccion,comuna,telefono,venta,fecha_entrega,tipo_pago,situacion,conciliado,anticipo,fecha_anticipo,saldo,fecha_saldo,tipo_pago_s,conciliado_saldo,pagado_100,has_drawing,items,items_cot,created_at,updated_at,descripcion,metros,observaciones';
+const OTS_LIST_COLS = 'ot,fecha,tipo_doc,boleta,factura,rut,cliente,direccion,comuna,telefono,venta,fecha_entrega,tipo_pago,situacion,conciliado,anticipo,fecha_anticipo,saldo,fecha_saldo,tipo_pago_s,conciliado_saldo,pagado_100,has_drawing,items,items_cot,created_at,updated_at,descripcion,metros,observaciones,conciliado_por,conciliado_en,conciliado_saldo_por,conciliado_saldo_en,pago_saldo_por,pago_saldo_en';
 async function fetchAllOts(){
   const pageSize = 1000;
   let all = [];
