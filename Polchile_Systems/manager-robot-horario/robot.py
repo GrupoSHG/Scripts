@@ -318,7 +318,9 @@ class Sesion:
             self.tecla("PageUp", 0.3)
         self.tecla("Home", 1)
         caja, umbral = CAJAS_FILTRO_ESPECIALES.get(ref_filtro, (CAJA_FILTRO, UMBRAL))
-        for _ in range(80):
+        # 160 filas: la lista crece cuando alguien guarda informes nuevos (07/12/2026 quedó
+        # "Stock de Productos en Bodegas" más allá de la fila 80 y el robot no lo encontró).
+        for _ in range(160):
             if self.calza(ref_filtro, caja, umbral=umbral):
                 return
             self.tecla("ArrowDown", 0.7)
@@ -611,11 +613,12 @@ def descargar(visible=False, calibrar=False):
                     time.sleep(ESPERA_ENTRE_INTENTOS)
             log("sesión de Manager iniciada")
             archivos = {}
+            error = None
             try:
                 if calibrar:
                     s.abrir_centro_informacion()
                     s.calibrar_lista()
-                    return archivos
+                    return archivos, None
                 log("exportando documentos_pendientes_fav")
                 archivos["documentos_pendientes_fav"] = s.exportar_documentos_pendientes()
                 s.abrir_centro_informacion()
@@ -623,10 +626,20 @@ def descargar(visible=False, calibrar=False):
                     log(f"exportando {tabla}")
                     s.seleccionar_informe(ref_filtro)
                     archivos[tabla] = s.exportar(sufijo, con_filtro_fechas=tabla in CON_FILTRO_FECHAS)
+            except Exception as e:
+                # Lo ya descargado se carga igual (07/12/2026: falló el quinto informe y se
+                # perdieron los cuatro anteriores); main() falla al final con este error.
+                if not archivos:
+                    raise
+                log(f"FALLÓ la exportación ({type(e).__name__}: {e}); se cargan los {len(archivos)} informes ya descargados")
+                error = e
             finally:
-                s.captura("ultimo_estado")
+                try:
+                    s.captura("ultimo_estado")
+                except Exception:
+                    pass      # la pestaña pudo cerrarse: no tapar el error original
                 s.logoff()
-            return archivos
+            return archivos, error
         finally:
             ctx.close()
 
@@ -641,7 +654,7 @@ def main():
     load_dotenv(os.path.join(BASE, ".env"))
     inicio = time.time()
     try:
-        archivos = descargar(visible="--ver" in sys.argv, calibrar="--calibrar" in sys.argv)
+        archivos, error_descarga = descargar(visible="--ver" in sys.argv, calibrar="--calibrar" in sys.argv)
         if "--sin-cargar" not in sys.argv:
             # Cada tabla se reemplaza por separado: si una falla (por ejemplo, Supabase
             # cancela por timeout) igual se cargan las demás y recién al final se falla.
@@ -654,6 +667,8 @@ def main():
                     fallidas.append(tabla)
             if fallidas:
                 raise RuntimeError(f"no se cargaron: {', '.join(fallidas)}")
+        if error_descarga:
+            raise error_descarga
         limpiar_descargas()
         log(f"OK en {time.time() - inicio:.0f}s")
     except Exception as e:
