@@ -30,3 +30,17 @@ jobs:
           GHL_POLCHILE_LOCATION: ${{ vars.GHL_POLCHILE_LOCATION }}
           SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
         run: python3 Polchile_Systems/sync_ghl_polchile.py
+
+      # NV ya creadas en Manager cuya oportunidad sigue en el pipeline de cotizaciones -> Vendido /
+      # "NV creada" (Polchile_Systems/ghl_nv_a_vendido.py). Sin el secret de escritura solo simula.
+      - name: Pasar a Vendido las cotizaciones con NV
+        continue-on-error: true
+        env:
+          GHL_POLCHILE_TOKEN_ESCRITURA: ${{ secrets.GHL_POLCHILE_TOKEN_ESCRITURA }}
+          SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
+        run: |
+          if [ -n "$GHL_POLCHILE_TOKEN_ESCRITURA" ]; then
+            python3 Polchile_Systems/ghl_nv_a_vendido.py --aplicar
+          else
+            python3 Polchile_Systems/ghl_nv_a_vendido.py
+          fi
