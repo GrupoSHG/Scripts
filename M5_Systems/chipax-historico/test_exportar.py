@@ -21,11 +21,14 @@ OCULTAS = [{"id": 1000 + i, "fechaEmision": "2016-05-01"} for i in range(7)]  # 
 CLIENTES = [{"id": i, "nombre": f"c{i}"} for i in range(30)]
 GASTOS = [{"id": i, "fecha": f"{2019 + i % 5}-03-01"} for i in range(120)]
 llamadas = {"compras": 0}
+paginas_pedidas = []
 
 
 class Fake:
     def get(self, ep, params):
-        p, l = params["page"], params["limit"]
+        assert "limit" not in params
+        p, l = params["page"], 200  # Chipax usa tamaño de página fijo
+        paginas_pedidas.append((ep, p))
         desde, hasta = params.get("fecha_desde"), params.get("fecha_hasta")
         if ep == "dtes":  # respeta el filtro
             base = [d for d in DTES + OCULTAS if desde <= d["fechaEmision"] <= hasta] if desde else DTES
@@ -69,4 +72,18 @@ ec.main()
 assert llamadas["compras"] > antes
 e2 = json.load(open(out / "manifiesto.json", encoding="utf-8"))["endpoints"]
 assert e2["dtes"]["filas"] == 457 and e2["compras"]["filas"] == 250
+
+# Retomar a mitad de endpoint: compras cortado después de la página 1 (100 filas guardadas, sin anotación)
+jsonl = out / "jsonl" / "compras.jsonl"
+lineas = jsonl.read_text(encoding="utf-8").splitlines()[:100]
+jsonl.write_text("\n".join(lineas) + "\n{\"id\": 10", encoding="utf-8")  # última línea cortada
+(out / "estado" / "compras.json").unlink()
+(out / "estado" / "compras.progreso.json").unlink()
+paginas_pedidas.clear()
+ec.main()
+pedidas = [p for ep, p in paginas_pedidas if ep == "compras"]
+print("páginas de compras pedidas al retomar:", pedidas)
+assert pedidas[0] == 1 and pedidas[1] == 2, pedidas  # sondea el tamaño y sigue en la 2
+e3 = json.load(open(out / "manifiesto.json", encoding="utf-8"))["endpoints"]
+assert e3["compras"]["filas"] == 250, e3["compras"]
 print("OK", sorted(str(p.relative_to(out)) for p in out.rglob("*") if p.is_file()))

@@ -178,14 +178,30 @@ def fechas_de(f: object) -> list[str]:
 
 
 class Destino:
-    """Escribe filas a un .jsonl a medida que llegan, sin duplicados, y lleva rango de fechas."""
+    """Escribe filas a un .jsonl a medida que llegan, sin duplicados, y lleva rango de fechas.
 
-    def __init__(self, ruta: Path):
+    Con continuar=True relee lo ya guardado (para retomar un endpoint a medias)."""
+
+    def __init__(self, ruta: Path, continuar: bool = False):
         self.ruta = ruta
-        self.fh = open(ruta, "w", encoding="utf-8")
         self.claves: set[str] = set()
         self.rangos: dict[str, list[str]] = {}
         self.n = 0
+        if continuar and ruta.exists():
+            previas = list(leer_jsonl_tolerante(ruta))
+            ruta.write_text("", encoding="utf-8")  # se reescribe limpio (sin una línea final cortada)
+            self.fh = open(ruta, "a", encoding="utf-8")
+            self.agregar(previas)
+        else:
+            self.fh = open(ruta, "w", encoding="utf-8")
+
+    def _rango(self, f: object) -> None:
+        if isinstance(f, dict):
+            for c, v in f.items():
+                if isinstance(v, str) and FECHA_RE.match(v) and ("fecha" in c.lower() or c.lower().endswith("_at")):
+                    d = v[:10]
+                    r = self.rangos.setdefault(c, [d, d])
+                    r[0], r[1] = min(r[0], d), max(r[1], d)
 
     def agregar(self, filas: list) -> int:
         nuevas = 0
@@ -196,12 +212,7 @@ class Destino:
             self.claves.add(k)
             self.fh.write(json.dumps(f, ensure_ascii=False, default=str) + "\n")
             nuevas += 1
-            if isinstance(f, dict):
-                for c, v in f.items():
-                    if isinstance(v, str) and FECHA_RE.match(v) and ("fecha" in c.lower() or c.lower().endswith("_at")):
-                        d = v[:10]
-                        r = self.rangos.setdefault(c, [d, d])
-                        r[0], r[1] = min(r[0], d), max(r[1], d)
+            self._rango(f)
         self.fh.flush()
         self.n += nuevas
         return nuevas
@@ -214,16 +225,19 @@ class Destino:
 
 
 def descargar(cx: Chipax, endpoint: str, destino: Destino | None, filtros: dict | None = None,
-              etiqueta: str | None = None) -> dict:
-    """Baja un endpoint completo página por página hacia `destino`. Devuelve estado y conteos."""
+              etiqueta: str | None = None, desde_pagina: int = 1, progreso: Path | None = None) -> dict:
+    """Baja un endpoint página por página hacia `destino`. Devuelve estado y conteos.
+
+    Chipax ignora el tamaño de página (20 o 50 filas fijas según el endpoint), así que no se
+    manda `limit`. Si `progreso` está, se anota ahí la última página guardada para poder retomar."""
     etiqueta = etiqueta or endpoint
     vistas: set[str] = set()
-    pagina, tot, recibidas, nuevas = 1, None, 0, 0
+    pagina, tot, recibidas, nuevas = desde_pagina, None, 0, 0
     primera_meta: dict = {}
     while pagina <= MAX_PAGINAS:
-        status, body = cx.get(endpoint, {"page": pagina, "limit": LIMITE, **(filtros or {})})
+        status, body = cx.get(endpoint, {"page": pagina, **(filtros or {})})
         if status != 200:
-            if pagina == 1:
+            if pagina == desde_pagina:
                 return {"estado": "no disponible" if status in NO_EXISTE else f"error HTTP {status}",
                         "http": status, "paginas": 0, "recibidas": 0, "nuevas": 0}
             return {"estado": f"incompleto (HTTP {status} en página {pagina})", "http": status,
@@ -231,7 +245,7 @@ def descargar(cx: Chipax, endpoint: str, destino: Destino | None, filtros: dict 
         items, meta = extraer_items(body)
         if items is None:  # objeto suelto (p. ej. flujo-caja/init)
             return {"estado": "ok (objeto)", "cuerpo": body, "paginas": 1, "recibidas": 0, "nuevas": 0}
-        if pagina == 1:
+        if pagina == desde_pagina:
             primera_meta, tot = meta, total_paginas(meta)
         if not items:
             break
@@ -242,7 +256,9 @@ def descargar(cx: Chipax, endpoint: str, destino: Destino | None, filtros: dict 
         recibidas += len(items)
         if destino is not None:
             nuevas += destino.agregar(items)
-        if pagina == 1 or pagina % CADA == 0 or (tot and pagina >= tot):
+        if progreso is not None:
+            progreso.write_text(json.dumps({"ultima_pagina": pagina, "total_paginas": tot}), encoding="utf-8")
+        if pagina == desde_pagina or pagina % CADA == 0 or (tot and pagina >= tot):
             de = f"/{tot}" if tot else ""
             log(f"  {etiqueta}: página {pagina}{de} · {recibidas} filas recibidas")
         if tot and pagina >= tot:
@@ -255,11 +271,22 @@ def descargar(cx: Chipax, endpoint: str, destino: Destino | None, filtros: dict 
     return {"estado": "ok", "paginas": pagina, "recibidas": recibidas, "nuevas": nuevas, "meta": primera_meta}
 
 
+def leer_jsonl_tolerante(ruta: Path):
+    """Como leer_jsonl, pero descarta una última línea cortada por una interrupción."""
+    with open(ruta, encoding="utf-8") as fh:
+        for linea in fh:
+            if not linea.strip():
+                continue
+            try:
+                yield json.loads(linea)
+            except json.JSONDecodeError:
+                continue
+
+
 def filtro_fecha_funciona(cx: Chipax, endpoint: str) -> tuple[bool, str]:
     """Pide una sola página del año pasado y revisa que todas las filas sean de ese año."""
     anio = date.today().year - 1
-    status, body = cx.get(endpoint, {"page": 1, "limit": LIMITE,
-                                     "fecha_desde": f"{anio}-01-01", "fecha_hasta": f"{anio}-12-31"})
+    status, body = cx.get(endpoint, {"page": 1, "fecha_desde": f"{anio}-01-01", "fecha_hasta": f"{anio}-12-31"})
     if status != 200:
         return False, f"el filtro de fecha da HTTP {status}"
     items, _ = extraer_items(body)
@@ -332,12 +359,37 @@ def nombre_archivo(endpoint: str) -> str:
     return endpoint.replace("/", "__")
 
 
-def exportar_endpoint(cx: Chipax, ep: str, salida: Path, verificar_desde: int | None) -> dict:
+def pagina_para_retomar(cx: Chipax, ep: str, jsonl: Path, progreso: Path) -> int:
+    """Página desde la que seguir un endpoint a medias (1 si no hay nada guardado)."""
+    if not jsonl.exists():
+        return 1
+    if progreso.exists():
+        try:
+            return int(json.loads(progreso.read_text(encoding="utf-8"))["ultima_pagina"]) + 1
+        except (ValueError, KeyError):
+            pass
+    # Sin anotación (corrida anterior a este cambio): se deduce del tamaño de página.
+    filas = sum(1 for _ in leer_jsonl_tolerante(jsonl))
+    st, body = cx.get(ep, {"page": 1})
+    items, _ = extraer_items(body) if st == 200 else (None, {})
+    if not filas or not items:
+        return 1
+    # Páginas completas guardadas = filas // tamaño. Si hubo filas repetidas entre páginas el
+    # cálculo queda corto y se repite alguna página: no duplica filas (Destino las descarta).
+    return filas // len(items) + 1
+
+
+def exportar_endpoint(cx: Chipax, ep: str, salida: Path, verificar_desde: int | None,
+                      reanudar: bool = False) -> dict:
     t0 = time.time()
     base = nombre_archivo(ep)
     jsonl = salida / "jsonl" / f"{base}.jsonl"
-    destino = Destino(jsonl)
-    r = descargar(cx, ep, destino)
+    progreso = salida / "estado" / f"{base}.progreso.json"
+    desde = pagina_para_retomar(cx, ep, jsonl, progreso) if reanudar else 1
+    destino = Destino(jsonl, continuar=desde > 1)
+    if desde > 1:
+        log(f"  {ep}: retomando en la página {desde} ({destino.n} filas ya guardadas)")
+    r = descargar(cx, ep, destino, desde_pagina=desde, progreso=progreso)
     info: dict = {"estado": r["estado"], "paginas": r.get("paginas", 0)}
     if r.get("meta"):
         info["meta_paginacion"] = r["meta"]
@@ -453,7 +505,7 @@ def main() -> None:
                 log(f"[{n}/{len(endpoints)}] {ep}: ya estaba ({info['estado']}, {info.get('filas', 0)} filas)")
                 continue
         log(f"[{n}/{len(endpoints)}] {ep}: empezando")
-        info = exportar_endpoint(cx, ep, salida, args.verificar_por_anio)
+        info = exportar_endpoint(cx, ep, salida, args.verificar_por_anio, reanudar=bool(args.reanudar))
         estado_ep.write_text(json.dumps(info, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
         manifiesto["endpoints"][ep] = info
         extra = f", +{info['filas_agregadas_por_anio']} por año" if info.get("filas_agregadas_por_anio") else ""
