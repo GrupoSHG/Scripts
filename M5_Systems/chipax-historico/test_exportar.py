@@ -1,0 +1,72 @@
+"""Prueba sin red del exportador con un Chipax simulado.
+
+  python test_exportar.py <carpeta_temporal_fuera_del_repo>
+"""
+import importlib.util
+import json
+import os
+import pathlib
+import shutil
+import sys
+
+out = pathlib.Path(sys.argv[1])
+shutil.rmtree(out, ignore_errors=True)
+spec = importlib.util.spec_from_file_location("ec", pathlib.Path(__file__).with_name("exportar_chipax.py"))
+ec = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(ec)
+ec.PAUSA = 0
+
+DTES = [{"id": i, "fechaEmision": f"{2018 + i % 8}-0{1 + i % 9}-15", "Saldo": {"saldoDeudor": i}} for i in range(450)]
+OCULTAS = [{"id": 1000 + i, "fechaEmision": "2016-05-01"} for i in range(7)]  # solo aparecen filtrando por año
+CLIENTES = [{"id": i, "nombre": f"c{i}"} for i in range(30)]
+GASTOS = [{"id": i, "fecha": f"{2019 + i % 5}-03-01"} for i in range(120)]
+llamadas = {"compras": 0}
+
+
+class Fake:
+    def get(self, ep, params):
+        p, l = params["page"], params["limit"]
+        desde, hasta = params.get("fecha_desde"), params.get("fecha_hasta")
+        if ep == "dtes":  # respeta el filtro
+            base = [d for d in DTES + OCULTAS if desde <= d["fechaEmision"] <= hasta] if desde else DTES
+            tot = max(1, -(-len(base) // l))
+            return 200, {"docs": base[(p - 1) * l:p * l], "paginationAttributes": {"totalPages": tot}}
+        if ep == "gastos":  # ignora el filtro
+            return 200, GASTOS[(p - 1) * l:p * l]
+        if ep == "clientes":  # ignora page
+            return 200, CLIENTES
+        if ep == "flujo-caja/init":
+            return 200, {"saldo": 1}
+        if ep == "compras":  # sin metadata, limit efectivo 100
+            llamadas["compras"] += 1
+            todo = [{"id": i} for i in range(250)]
+            return 200, todo[(p - 1) * 100:p * 100]
+        return 404, None
+
+
+ec.Chipax = lambda a, b: Fake()
+os.environ["CHIPAX_APP_ID"] = "a"
+os.environ["CHIPAX_SECRET"] = "b"
+eps = ["dtes", "gastos", "clientes", "flujo-caja/init", "compras", "honorarios"]
+sys.argv = ["x", "--empresa", "test", "--salida", str(out), "--verificar-por-anio", "2015", "--solo", *eps]
+ec.main()
+e = json.load(open(out / "manifiesto.json", encoding="utf-8"))["endpoints"]
+for k, v in e.items():
+    print(k, "|", v["estado"], "|", v.get("filas"), "|", v.get("verificacion_por_anio", ""), "|", v.get("filas_agregadas_por_anio", ""))
+assert e["dtes"]["filas"] == 457 and e["dtes"]["filas_agregadas_por_anio"] == 7
+assert e["gastos"]["filas"] == 120 and e["gastos"]["verificacion_por_anio"].startswith("omitida")
+assert e["clientes"]["filas"] == 30
+assert e["compras"]["filas"] == 250
+assert e["honorarios"]["estado"] == "no disponible"
+assert len(json.load(open(out / "json" / "dtes.json", encoding="utf-8"))) == 457
+assert json.load(open(out / "json" / "flujo-caja__init.json", encoding="utf-8")) == {"saldo": 1}
+
+# Reanudar: compras quedó cortado, el resto ya estaba
+(out / "estado" / "compras.json").unlink()
+antes = llamadas["compras"]
+sys.argv = ["x", "--empresa", "test", "--reanudar", str(out), "--sin-excel", "--solo", *eps]
+ec.main()
+assert llamadas["compras"] > antes
+e2 = json.load(open(out / "manifiesto.json", encoding="utf-8"))["endpoints"]
+assert e2["dtes"]["filas"] == 457 and e2["compras"]["filas"] == 250
+print("OK", sorted(str(p.relative_to(out)) for p in out.rglob("*") if p.is_file()))

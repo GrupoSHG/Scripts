@@ -7,18 +7,22 @@ y guarda, por endpoint:
 
   <salida>/json/<endpoint>.json   respuesta cruda completa (sin pérdida)
   <salida>/csv/<endpoint>.csv     tabla aplanada (UTF-8 con BOM, abre bien en Excel)
+  <salida>/estado/<endpoint>.json resumen del endpoint (permite reanudar)
   <salida>/chipax_<empresa>.xlsx  una hoja por endpoint (si cabe en Excel)
   <salida>/manifiesto.json        estado, filas, páginas y rango de fechas por endpoint
+
+Cada página se escribe a disco apenas llega (no se junta todo en memoria). Si la
+corrida se corta, --reanudar <carpeta> se salta los endpoints ya terminados.
 
 Los datos NUNCA se guardan dentro del repo (Scripts es público): la carpeta de
 salida por defecto es ~/Downloads/chipax-historico/<empresa>-<fecha>. Por consola
 solo se imprimen conteos.
 
 Uso:
-  python exportar_chipax.py --empresa m5
-  python exportar_chipax.py --empresa m5 --env C:\\ruta\\chipax_m5.env
-  python exportar_chipax.py --empresa m5 --solo dtes compras
-  python exportar_chipax.py --empresa m5 --verificar-por-anio 2015
+  python exportar_chipax.py --empresa m5 --env C:/ruta/chipax_m5.env
+  python exportar_chipax.py --empresa m5 --env ... --verificar-por-anio 2015
+  python exportar_chipax.py --empresa m5 --env ... --reanudar C:/Users/.../m5-20261210-1204
+  python exportar_chipax.py --empresa m5 --env ... --solo dtes compras
 """
 
 from __future__ import annotations
@@ -40,15 +44,13 @@ BASE = "https://api.chipax.com/v2"
 LIMITE = 200          # filas pedidas por página
 MAX_PAGINAS = 5000    # tope de seguridad por endpoint
 PAUSA = 0.2           # segundos entre páginas
+CADA = 5              # cada cuántas páginas se informa el avance
 
-# Endpoints confirmados (documentación v1 en Postman + los que ya usa el Cockpit).
-CONFIRMADOS = [
-    "dtes", "compras", "gastos", "movimientos", "clientes", "productos",
-    "notas-venta", "cuentas-corrientes", "cuentas", "tipos-cuentas",
-    "lineas-negocio", "monedas", "flujo-caja/init", "flujo-caja/cartolas",
-    "flujo-caja/categorias",
+# Orden: maestros y chicos primero, probables después, los pesados al final.
+CONFIRMADOS_CHICOS = [
+    "cuentas-corrientes", "cuentas", "tipos-cuentas", "lineas-negocio", "monedas",
+    "flujo-caja/init", "flujo-caja/categorias", "clientes", "productos",
 ]
-# Probables: se intentan y, si no existen (404/400/405), quedan como "no disponible".
 PROBABLES = [
     "proveedores", "honorarios", "boletas-honorarios", "remuneraciones",
     "liquidaciones", "empleados", "trabajadores", "impuestos", "f29",
@@ -59,6 +61,9 @@ PROBABLES = [
     "retenciones", "saldos", "documentos", "boletas", "guias-despacho",
     "flujo-caja/movimientos", "flujo-caja/proyecciones", "flujo-caja/presupuestos",
 ]
+CONFIRMADOS_PESADOS = [
+    "dtes", "notas-venta", "flujo-caja/cartolas", "gastos", "movimientos", "compras",
+]
 # Endpoints con filtro de fecha, para --verificar-por-anio.
 CON_FECHA = {
     "dtes", "compras", "gastos", "movimientos", "notas-venta",
@@ -66,6 +71,7 @@ CON_FECHA = {
     "cartolas", "pagos", "cobros",
 }
 NO_EXISTE = {400, 404, 405, 501}
+FECHA_RE = re.compile(r"^\d{4}-\d{2}-\d{2}")
 
 
 def log(msg: str) -> None:
@@ -74,17 +80,16 @@ def log(msg: str) -> None:
 
 def cargar_env(ruta: str | None) -> None:
     """Lee un .env simple (CLAVE=valor) sin depender de python-dotenv."""
-    candidatos = [Path(ruta)] if ruta else [Path(__file__).with_name(".env")]
-    for p in candidatos:
-        if p.is_file():
-            for linea in p.read_text(encoding="utf-8").splitlines():
-                linea = linea.strip()
-                if not linea or linea.startswith("#") or "=" not in linea:
-                    continue
-                k, v = linea.split("=", 1)
-                os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
-        elif ruta:
-            sys.exit(f"No existe el archivo de credenciales: {p}")
+    p = Path(ruta) if ruta else Path(__file__).with_name(".env")
+    if p.is_file():
+        for linea in p.read_text(encoding="utf-8-sig").splitlines():
+            linea = linea.strip()
+            if not linea or linea.startswith("#") or "=" not in linea:
+                continue
+            k, v = linea.split("=", 1)
+            os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
+    elif ruta:
+        sys.exit(f"No existe el archivo de credenciales: {p}")
 
 
 class Chipax:
@@ -104,7 +109,7 @@ class Chipax:
             sys.exit("Login Chipax sin token en la respuesta.")
 
     def get(self, endpoint: str, params: dict) -> tuple[int, object]:
-        """GET con reintentos (429/5xx) y re-login ante 401. Devuelve (status, json|None)."""
+        """GET con reintentos (429/5xx/red) y re-login ante 401. Devuelve (status, json|None)."""
         relogin = False
         for intento in range(6):
             try:
@@ -137,8 +142,7 @@ def extraer_items(body: object) -> tuple[list | None, dict]:
     if isinstance(body, dict):
         for k in ("items", "docs", "data", "results", "rows"):
             if isinstance(body.get(k), list):
-                meta = {kk: vv for kk, vv in body.items() if kk != k}
-                return body[k], meta
+                return body[k], {kk: vv for kk, vv in body.items() if kk != k}
     return None, {}
 
 
@@ -158,43 +162,6 @@ def huella(items: list) -> str:
     return hashlib.sha1(json.dumps(items[:5] + items[-5:], sort_keys=True, default=str).encode()).hexdigest()
 
 
-def descargar(cx: Chipax, endpoint: str, filtros: dict | None = None) -> dict:
-    """Descarga un endpoint completo. Devuelve {estado, items|cuerpo, paginas, meta}."""
-    filas: list = []
-    vistas: set[str] = set()
-    pagina, tot = 1, None
-    primera_meta: dict = {}
-    while pagina <= MAX_PAGINAS:
-        params = {"page": pagina, "limit": LIMITE, **(filtros or {})}
-        status, body = cx.get(endpoint, params)
-        if status != 200:
-            if pagina == 1:
-                return {"estado": "no disponible" if status in NO_EXISTE else f"error HTTP {status}",
-                        "http": status, "items": [], "paginas": 0}
-            return {"estado": f"incompleto (HTTP {status} en página {pagina})", "http": status,
-                    "items": filas, "paginas": pagina - 1, "meta": primera_meta}
-        items, meta = extraer_items(body)
-        if items is None:  # objeto suelto (p. ej. flujo-caja/init)
-            return {"estado": "ok (objeto)", "cuerpo": body, "items": [], "paginas": 1}
-        if pagina == 1:
-            primera_meta = meta
-            tot = total_paginas(meta)
-        if not items:
-            break
-        h = huella(items)
-        if h in vistas:  # el endpoint ignora "page": devuelve siempre lo mismo
-            break
-        vistas.add(h)
-        filas.extend(items)
-        if tot and pagina >= tot:
-            break
-        pagina += 1
-        time.sleep(PAUSA)
-    else:
-        return {"estado": f"tope de {MAX_PAGINAS} páginas", "items": filas, "paginas": MAX_PAGINAS, "meta": primera_meta}
-    return {"estado": "ok", "items": filas, "paginas": pagina, "meta": primera_meta}
-
-
 def clave_fila(f: object) -> str:
     if isinstance(f, dict):
         for k in ("id", "_id", "ID", "uuid"):
@@ -203,36 +170,110 @@ def clave_fila(f: object) -> str:
     return "h:" + hashlib.sha1(json.dumps(f, sort_keys=True, default=str).encode()).hexdigest()
 
 
-def verificar_por_anio(cx: Chipax, endpoint: str, filas: list, desde: int) -> tuple[list, int]:
-    """Vuelve a bajar por año (fecha_desde/fecha_hasta) y agrega filas que la descarga completa no trajo."""
-    claves = {clave_fila(f) for f in filas}
-    nuevas = 0
-    for anio in range(desde, date.today().year + 1):
-        r = descargar(cx, endpoint, {"fecha_desde": f"{anio}-01-01", "fecha_hasta": f"{anio}-12-31"})
-        for f in r.get("items", []):
+def fechas_de(f: object) -> list[str]:
+    if not isinstance(f, dict):
+        return []
+    return [v[:10] for k, v in f.items()
+            if isinstance(v, str) and FECHA_RE.match(v) and ("fecha" in k.lower() or k.lower().endswith("_at"))]
+
+
+class Destino:
+    """Escribe filas a un .jsonl a medida que llegan, sin duplicados, y lleva rango de fechas."""
+
+    def __init__(self, ruta: Path):
+        self.ruta = ruta
+        self.fh = open(ruta, "w", encoding="utf-8")
+        self.claves: set[str] = set()
+        self.rangos: dict[str, list[str]] = {}
+        self.n = 0
+
+    def agregar(self, filas: list) -> int:
+        nuevas = 0
+        for f in filas:
             k = clave_fila(f)
-            if k not in claves:
-                claves.add(k)
-                filas.append(f)
-                nuevas += 1
-    return filas, nuevas
+            if k in self.claves:
+                continue
+            self.claves.add(k)
+            self.fh.write(json.dumps(f, ensure_ascii=False, default=str) + "\n")
+            nuevas += 1
+            if isinstance(f, dict):
+                for c, v in f.items():
+                    if isinstance(v, str) and FECHA_RE.match(v) and ("fecha" in c.lower() or c.lower().endswith("_at")):
+                        d = v[:10]
+                        r = self.rangos.setdefault(c, [d, d])
+                        r[0], r[1] = min(r[0], d), max(r[1], d)
+        self.fh.flush()
+        self.n += nuevas
+        return nuevas
+
+    def cerrar(self) -> None:
+        self.fh.close()
+
+    def rango_fechas(self) -> dict:
+        return {k: {"desde": a, "hasta": b} for k, (a, b) in self.rangos.items()}
 
 
-FECHA_RE = re.compile(r"^\d{4}-\d{2}-\d{2}")
+def descargar(cx: Chipax, endpoint: str, destino: Destino | None, filtros: dict | None = None,
+              etiqueta: str | None = None) -> dict:
+    """Baja un endpoint completo página por página hacia `destino`. Devuelve estado y conteos."""
+    etiqueta = etiqueta or endpoint
+    vistas: set[str] = set()
+    pagina, tot, recibidas, nuevas = 1, None, 0, 0
+    primera_meta: dict = {}
+    while pagina <= MAX_PAGINAS:
+        status, body = cx.get(endpoint, {"page": pagina, "limit": LIMITE, **(filtros or {})})
+        if status != 200:
+            if pagina == 1:
+                return {"estado": "no disponible" if status in NO_EXISTE else f"error HTTP {status}",
+                        "http": status, "paginas": 0, "recibidas": 0, "nuevas": 0}
+            return {"estado": f"incompleto (HTTP {status} en página {pagina})", "http": status,
+                    "paginas": pagina - 1, "recibidas": recibidas, "nuevas": nuevas, "meta": primera_meta}
+        items, meta = extraer_items(body)
+        if items is None:  # objeto suelto (p. ej. flujo-caja/init)
+            return {"estado": "ok (objeto)", "cuerpo": body, "paginas": 1, "recibidas": 0, "nuevas": 0}
+        if pagina == 1:
+            primera_meta, tot = meta, total_paginas(meta)
+        if not items:
+            break
+        h = huella(items)
+        if h in vistas:  # el endpoint ignora "page": devuelve siempre lo mismo
+            break
+        vistas.add(h)
+        recibidas += len(items)
+        if destino is not None:
+            nuevas += destino.agregar(items)
+        if pagina == 1 or pagina % CADA == 0 or (tot and pagina >= tot):
+            de = f"/{tot}" if tot else ""
+            log(f"  {etiqueta}: página {pagina}{de} · {recibidas} filas recibidas")
+        if tot and pagina >= tot:
+            break
+        pagina += 1
+        time.sleep(PAUSA)
+    else:
+        return {"estado": f"tope de {MAX_PAGINAS} páginas", "paginas": MAX_PAGINAS,
+                "recibidas": recibidas, "nuevas": nuevas, "meta": primera_meta}
+    return {"estado": "ok", "paginas": pagina, "recibidas": recibidas, "nuevas": nuevas, "meta": primera_meta}
 
 
-def rango_fechas(filas: list) -> dict:
-    """Mínimo y máximo por cada campo de fecha de primer nivel (fecha*, created_at, ...)."""
-    rangos: dict[str, list[str]] = {}
-    for f in filas:
-        if not isinstance(f, dict):
-            continue
-        for k, v in f.items():
-            if isinstance(v, str) and FECHA_RE.match(v) and ("fecha" in k.lower() or k.lower().endswith("_at")):
-                d = v[:10]
-                r = rangos.setdefault(k, [d, d])
-                r[0], r[1] = min(r[0], d), max(r[1], d)
-    return {k: {"desde": a, "hasta": b} for k, (a, b) in rangos.items()}
+def filtro_fecha_funciona(cx: Chipax, endpoint: str) -> tuple[bool, str]:
+    """Pide una sola página del año pasado y revisa que todas las filas sean de ese año."""
+    anio = date.today().year - 1
+    status, body = cx.get(endpoint, {"page": 1, "limit": LIMITE,
+                                     "fecha_desde": f"{anio}-01-01", "fecha_hasta": f"{anio}-12-31"})
+    if status != 200:
+        return False, f"el filtro de fecha da HTTP {status}"
+    items, _ = extraer_items(body)
+    if items is None:
+        return False, "respuesta no tabular con filtro"
+    if not items:
+        return True, "filtro aceptado (año de prueba sin filas)"
+    con_fecha = [fechas_de(f) for f in items]
+    if not any(con_fecha):
+        return False, "las filas no traen campos de fecha para comprobar el filtro"
+    fuera = sum(1 for fs in con_fecha if fs and not any(d.startswith(str(anio)) for d in fs))
+    if fuera:
+        return False, f"Chipax ignora el filtro de fecha ({fuera} de {len(items)} filas fuera de {anio})"
+    return True, "filtro respetado"
 
 
 def aplanar(f: object, pref: str = "") -> dict:
@@ -251,16 +292,117 @@ def aplanar(f: object, pref: str = "") -> dict:
     return out
 
 
-def columnas(planas: list[dict]) -> list[str]:
+def leer_jsonl(ruta: Path):
+    with open(ruta, encoding="utf-8") as fh:
+        for linea in fh:
+            if linea.strip():
+                yield json.loads(linea)
+
+
+def columnas_jsonl(ruta: Path) -> list[str]:
     cols: dict[str, None] = {}
-    for p in planas:
-        for k in p:
+    for f in leer_jsonl(ruta):
+        for k in aplanar(f):
             cols.setdefault(k, None)
     return list(cols)
 
 
+def finalizar_tabla(jsonl: Path, json_final: Path, csv_final: Path) -> int:
+    """jsonl → JSON (lista) y CSV, leyendo de a una fila. Devuelve cantidad de columnas."""
+    with open(json_final, "w", encoding="utf-8") as out:
+        out.write("[\n")
+        primero = True
+        with open(jsonl, encoding="utf-8") as fh:
+            for linea in fh:
+                if not linea.strip():
+                    continue
+                out.write(("" if primero else ",\n") + linea.rstrip("\n"))
+                primero = False
+        out.write("\n]\n")
+    cols = columnas_jsonl(jsonl)
+    with open(csv_final, "w", newline="", encoding="utf-8-sig") as fh:
+        w = csv.DictWriter(fh, fieldnames=cols, extrasaction="ignore")
+        w.writeheader()
+        for f in leer_jsonl(jsonl):
+            w.writerow(aplanar(f))
+    return len(cols)
+
+
 def nombre_archivo(endpoint: str) -> str:
     return endpoint.replace("/", "__")
+
+
+def exportar_endpoint(cx: Chipax, ep: str, salida: Path, verificar_desde: int | None) -> dict:
+    t0 = time.time()
+    base = nombre_archivo(ep)
+    jsonl = salida / "jsonl" / f"{base}.jsonl"
+    destino = Destino(jsonl)
+    r = descargar(cx, ep, destino)
+    info: dict = {"estado": r["estado"], "paginas": r.get("paginas", 0)}
+    if r.get("meta"):
+        info["meta_paginacion"] = r["meta"]
+
+    if verificar_desde and ep in CON_FECHA and r["estado"] == "ok" and destino.n:
+        funciona, motivo = filtro_fecha_funciona(cx, ep)
+        if funciona:
+            agregadas = 0
+            for anio in range(verificar_desde, date.today().year + 1):
+                ra = descargar(cx, ep, destino, {"fecha_desde": f"{anio}-01-01", "fecha_hasta": f"{anio}-12-31"},
+                               etiqueta=f"{ep} {anio}")
+                agregadas += ra.get("nuevas", 0)
+                if ra.get("nuevas"):
+                    log(f"  {ep} {anio}: {ra['nuevas']} filas que la descarga completa no trajo")
+            info["verificacion_por_anio"] = f"hecha desde {verificar_desde}"
+            info["filas_agregadas_por_anio"] = agregadas
+        else:
+            info["verificacion_por_anio"] = f"omitida: {motivo}"
+            log(f"  {ep}: verificación por año omitida ({motivo})")
+    destino.cerrar()
+
+    info["filas"] = destino.n
+    if "cuerpo" in r:
+        (salida / "json" / f"{base}.json").write_text(
+            json.dumps(r["cuerpo"], ensure_ascii=False, indent=1, default=str), encoding="utf-8")
+    if destino.n:
+        info["columnas"] = finalizar_tabla(jsonl, salida / "json" / f"{base}.json", salida / "csv" / f"{base}.csv")
+        info["rango_fechas"] = destino.rango_fechas()
+    else:
+        jsonl.unlink(missing_ok=True)
+    info["segundos"] = round(time.time() - t0, 1)
+    return info
+
+
+def armar_excel(salida: Path, empresa: str, manifiesto: dict) -> None:
+    try:
+        from openpyxl import Workbook
+    except ImportError:
+        log("openpyxl no está instalado: se omite el Excel (los CSV y JSON están completos).")
+        return
+    wb = Workbook(write_only=True)
+    resumen = wb.create_sheet("_resumen")
+    resumen.append(["endpoint", "estado", "filas", "páginas", "verificación por año"])
+    for ep, i in manifiesto["endpoints"].items():
+        resumen.append([ep, i["estado"], i.get("filas", 0), i.get("paginas", 0), i.get("verificacion_por_anio", "")])
+    usados: set[str] = set()
+    for ep, i in manifiesto["endpoints"].items():
+        jsonl = salida / "jsonl" / f"{nombre_archivo(ep)}.jsonl"
+        if not i.get("filas") or not jsonl.exists():
+            continue
+        if i["filas"] >= 1_048_575:
+            log(f"{ep}: demasiadas filas para Excel, queda solo en CSV")
+            continue
+        hoja = re.sub(r"[\[\]:*?/\\]", "_", ep)[:31]
+        while hoja in usados:
+            hoja = hoja[:28] + f"_{len(usados)}"
+        usados.add(hoja)
+        ws = wb.create_sheet(hoja)
+        cols = columnas_jsonl(jsonl)
+        ws.append(cols)
+        for f in leer_jsonl(jsonl):
+            p = aplanar(f)
+            ws.append([p.get(c) for c in cols])
+    wb.save(salida / f"chipax_{empresa}.xlsx")
+    log(f"Excel: chipax_{empresa}.xlsx")
 
 
 def main() -> None:
@@ -268,10 +410,11 @@ def main() -> None:
     ap.add_argument("--empresa", required=True, help="Etiqueta de la empresa (m5, cys, ...): va en el nombre de la carpeta.")
     ap.add_argument("--env", help="Archivo .env con CHIPAX_APP_ID y CHIPAX_SECRET (por defecto ./.env junto al script).")
     ap.add_argument("--salida", help="Carpeta de salida (por defecto ~/Downloads/chipax-historico/<empresa>-<fecha>).")
+    ap.add_argument("--reanudar", metavar="CARPETA", help="Continúa una corrida cortada: se salta los endpoints ya terminados.")
     ap.add_argument("--solo", nargs="+", help="Solo estos endpoints.")
     ap.add_argument("--sin-probables", action="store_true", help="No intentar endpoints no documentados.")
     ap.add_argument("--verificar-por-anio", type=int, metavar="AÑO",
-                    help="Además baja por año desde AÑO los endpoints con fecha y agrega lo que falte.")
+                    help="Además baja por año desde AÑO los endpoints con fecha (si Chipax respeta el filtro) y agrega lo que falte.")
     ap.add_argument("--sin-excel", action="store_true")
     args = ap.parse_args()
 
@@ -280,89 +423,54 @@ def main() -> None:
     if not app_id or not secret:
         sys.exit("Faltan CHIPAX_APP_ID y CHIPAX_SECRET (variables de entorno o archivo .env).")
 
-    salida = Path(args.salida) if args.salida else (
-        Path.home() / "Downloads" / "chipax-historico" / f"{args.empresa}-{datetime.now():%Y%m%d-%H%M}")
+    if args.reanudar:
+        salida = Path(args.reanudar)
+        if not salida.is_dir():
+            sys.exit(f"No existe la carpeta a reanudar: {salida}")
+    elif args.salida:
+        salida = Path(args.salida)
+    else:
+        salida = Path.home() / "Downloads" / "chipax-historico" / f"{args.empresa}-{datetime.now():%Y%m%d-%H%M}"
     repo = Path(__file__).resolve().parents[2]
     if repo in salida.resolve().parents or salida.resolve() == repo:
         sys.exit("La carpeta de salida no puede estar dentro del repo (es público).")
-    (salida / "json").mkdir(parents=True, exist_ok=True)
-    (salida / "csv").mkdir(parents=True, exist_ok=True)
+    for sub in ("json", "jsonl", "csv", "estado"):
+        (salida / sub).mkdir(parents=True, exist_ok=True)
 
-    endpoints = args.solo or (CONFIRMADOS + ([] if args.sin_probables else PROBABLES))
+    endpoints = args.solo or (CONFIRMADOS_CHICOS + ([] if args.sin_probables else PROBABLES) + CONFIRMADOS_PESADOS)
     cx = Chipax(app_id, secret)
     log(f"Sesión iniciada. {len(endpoints)} endpoints por revisar. Salida: {salida}")
 
     manifiesto = {"empresa": args.empresa, "inicio": datetime.now().isoformat(timespec="seconds"),
-                  "base": BASE, "endpoints": {}}
-    tablas: dict[str, list[dict]] = {}
+                  "base": BASE, "verificar_por_anio_desde": args.verificar_por_anio, "endpoints": {}}
 
-    for ep in endpoints:
-        t0 = time.time()
-        r = descargar(cx, ep)
-        filas = r.get("items", [])
-        extra = None
-        if args.verificar_por_anio and ep in CON_FECHA and r["estado"].startswith("ok") and filas is not None:
-            filas, extra = verificar_por_anio(cx, ep, filas, args.verificar_por_anio)
-
-        info = {"estado": r["estado"], "filas": len(filas), "paginas": r.get("paginas", 0),
-                "segundos": round(time.time() - t0, 1)}
-        if extra is not None:
-            info["filas_agregadas_por_anio"] = extra
-        if r.get("meta"):
-            info["meta_paginacion"] = r["meta"]
-
-        if r["estado"].startswith("ok") or r["estado"].startswith("incompleto") or r["estado"].startswith("tope"):
-            cuerpo = r["cuerpo"] if "cuerpo" in r else filas
-            (salida / "json" / f"{nombre_archivo(ep)}.json").write_text(
-                json.dumps(cuerpo, ensure_ascii=False, indent=1, default=str), encoding="utf-8")
-            if filas:
-                planas = [aplanar(f) for f in filas]
-                cols = columnas(planas)
-                with open(salida / "csv" / f"{nombre_archivo(ep)}.csv", "w", newline="", encoding="utf-8-sig") as fh:
-                    w = csv.DictWriter(fh, fieldnames=cols, extrasaction="ignore")
-                    w.writeheader()
-                    w.writerows(planas)
-                tablas[ep] = planas
-                info["columnas"] = len(cols)
-                info["rango_fechas"] = rango_fechas(filas)
-
+    for n, ep in enumerate(endpoints, 1):
+        estado_ep = salida / "estado" / f"{nombre_archivo(ep)}.json"
+        if args.reanudar and estado_ep.exists():
+            info = json.loads(estado_ep.read_text(encoding="utf-8"))
+            if not info["estado"].startswith(("incompleto", "error", "tope")):
+                manifiesto["endpoints"][ep] = info
+                log(f"[{n}/{len(endpoints)}] {ep}: ya estaba ({info['estado']}, {info.get('filas', 0)} filas)")
+                continue
+        log(f"[{n}/{len(endpoints)}] {ep}: empezando")
+        info = exportar_endpoint(cx, ep, salida, args.verificar_por_anio)
+        estado_ep.write_text(json.dumps(info, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
         manifiesto["endpoints"][ep] = info
-        extra_txt = f", +{extra} por año" if extra else ""
-        log(f"{ep}: {info['estado']} · {info['filas']} filas · {info['paginas']} págs{extra_txt}")
+        extra = f", +{info['filas_agregadas_por_anio']} por año" if info.get("filas_agregadas_por_anio") else ""
+        log(f"[{n}/{len(endpoints)}] {ep}: {info['estado']} · {info.get('filas', 0)} filas · "
+            f"{info['paginas']} págs · {info['segundos']} s{extra}")
 
     manifiesto["fin"] = datetime.now().isoformat(timespec="seconds")
     (salida / "manifiesto.json").write_text(json.dumps(manifiesto, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
-
-    if not args.sin_excel and tablas:
-        try:
-            from openpyxl import Workbook
-            wb = Workbook(write_only=True)
-            resumen = wb.create_sheet("_resumen")
-            resumen.append(["endpoint", "estado", "filas", "páginas"])
-            for ep, i in manifiesto["endpoints"].items():
-                resumen.append([ep, i["estado"], i["filas"], i["paginas"]])
-            usados: set[str] = set()
-            for ep, planas in tablas.items():
-                if len(planas) >= 1_048_575:
-                    log(f"{ep}: demasiadas filas para Excel, queda solo en CSV")
-                    continue
-                hoja = re.sub(r"[\[\]:*?/\\]", "_", ep)[:31]
-                while hoja in usados:
-                    hoja = hoja[:29] + f"_{len(usados)}"
-                usados.add(hoja)
-                ws = wb.create_sheet(hoja)
-                cols = columnas(planas)
-                ws.append(cols)
-                for p in planas:
-                    ws.append([p.get(c) if not isinstance(p.get(c), (dict, list)) else json.dumps(p.get(c)) for c in cols])
-            wb.save(salida / f"chipax_{args.empresa}.xlsx")
-            log(f"Excel: chipax_{args.empresa}.xlsx")
-        except ImportError:
-            log("openpyxl no está instalado: se omite el Excel (los CSV y JSON están completos).")
+    if not args.sin_excel:
+        armar_excel(salida, args.empresa, manifiesto)
 
     ok = sum(1 for i in manifiesto["endpoints"].values() if i["estado"].startswith("ok"))
-    filas = sum(i["filas"] for i in manifiesto["endpoints"].values())
+    filas = sum(i.get("filas", 0) for i in manifiesto["endpoints"].values())
+    malos = [ep for ep, i in manifiesto["endpoints"].items() if i["estado"].startswith(("incompleto", "error", "tope"))]
     log(f"Listo: {ok} endpoints con datos, {filas} filas en total. Revisa manifiesto.json.")
+    if malos:
+        log(f"Con problemas ({len(malos)}): {', '.join(malos)}. Reintentar con --reanudar {salida}")
 
 
 if __name__ == "__main__":
