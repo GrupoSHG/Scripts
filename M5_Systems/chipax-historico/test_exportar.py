@@ -36,8 +36,9 @@ class Fake:
             return 200, {"docs": base[(p - 1) * l:p * l], "paginationAttributes": {"totalPages": tot}}
         if ep == "gastos":  # ignora el filtro
             return 200, GASTOS[(p - 1) * l:p * l]
-        if ep == "clientes":  # ignora page
-            return 200, CLIENTES
+        if ep == "clientes":  # ignora page y además devuelve las filas en otro orden cada vez
+            import random
+            return 200, random.sample(CLIENTES, len(CLIENTES))
         if ep == "flujo-caja/init":
             return 200, {"saldo": 1}
         if ep == "compras":  # sin metadata, limit efectivo 100

@@ -232,6 +232,7 @@ def descargar(cx: Chipax, endpoint: str, destino: Destino | None, filtros: dict 
     manda `limit`. Si `progreso` está, se anota ahí la última página guardada para poder retomar."""
     etiqueta = etiqueta or endpoint
     vistas: set[str] = set()
+    claves_ant: frozenset | None = None
     pagina, tot, recibidas, nuevas = desde_pagina, None, 0, 0
     primera_meta: dict = {}
     while pagina <= MAX_PAGINAS:
@@ -249,10 +250,14 @@ def descargar(cx: Chipax, endpoint: str, destino: Destino | None, filtros: dict 
             primera_meta, tot = meta, total_paginas(meta)
         if not items:
             break
+        # El endpoint ignora "page" si devuelve las mismas filas que la página anterior, aunque
+        # cambie el orden o algún campo (clientes devuelve siempre los mismos 20, desordenados).
+        claves_pag = frozenset(clave_fila(f) for f in items)
         h = huella(items)
-        if h in vistas:  # el endpoint ignora "page": devuelve siempre lo mismo
+        if h in vistas or (claves_ant is not None and claves_pag <= claves_ant):
             break
         vistas.add(h)
+        claves_ant = claves_pag
         recibidas += len(items)
         if destino is not None:
             nuevas += destino.agregar(items)
