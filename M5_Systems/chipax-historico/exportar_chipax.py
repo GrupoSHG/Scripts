@@ -64,6 +64,11 @@ PROBABLES = [
 CONFIRMADOS_PESADOS = [
     "dtes", "notas-venta", "flujo-caja/cartolas", "gastos", "movimientos", "compras",
 ]
+# Encontradas en el código de la web de Chipax (sondear_rutas.py) y que responden con la clave de API.
+DE_LA_WEB = ["saldo-cuentas", "ordenes-pago", "clientes/cobranza"]
+# Derivados: se arman pidiendo fichas a partir de lo ya bajado. "clientes" entrega siempre los
+# mismos 20, pero /clientes/<rut> devuelve la ficha completa de cualquier cliente.
+DERIVADOS = ["clientes/por-rut"]
 # Endpoints con filtro de fecha, para --verificar-por-anio.
 CON_FECHA = {
     "dtes", "compras", "gastos", "movimientos", "notas-venta",
@@ -424,8 +429,55 @@ def pagina_para_retomar(cx: Chipax, ep: str, jsonl: Path, progreso: Path) -> int
     return filas // len(items) + 1
 
 
+def ruts_de_clientes(salida: Path) -> list[str]:
+    """RUT de clientes que aparecen en las ventas ya bajadas (dtes y notas de venta)."""
+    ruts: list[str] = []
+    for ep in ("dtes", "notas-venta"):
+        jl = salida / "jsonl" / f"{nombre_archivo(ep)}.jsonl"
+        if not jl.exists():
+            continue
+        for f in leer_jsonl(jl):
+            if not isinstance(f, dict):
+                continue
+            for r in ((f.get("ClienteNormalizado") or {}).get("rut"), (f.get("Cliente") or {}).get("rut"),
+                      f.get("rutReceptor"), f.get("rut")):
+                if r and r not in ruts:
+                    ruts.append(str(r))
+    return ruts
+
+
+def exportar_fichas_clientes(cx: Chipax, salida: Path) -> dict:
+    t0 = time.time()
+    jsonl = salida / "jsonl" / f"{nombre_archivo('clientes/por-rut')}.jsonl"
+    destino = Destino(jsonl)
+    ruts = ruts_de_clientes(salida)
+    sin_ficha = 0
+    for i, rut in enumerate(ruts, 1):
+        st, body = cx.get(f"clientes/{rut}", {})
+        items, _ = extraer_items(body) if st == 200 else (None, {})
+        if items:
+            destino.agregar(items)
+        elif st == 200 and isinstance(body, dict) and body:
+            destino.agregar([body])
+        else:
+            sin_ficha += 1
+        if i % 10 == 0:
+            log(f"  clientes/por-rut: {i}/{len(ruts)} RUT consultados")
+        time.sleep(PAUSA)
+    destino.cerrar()
+    info = {"estado": "ok" if ruts else "sin RUT (falta bajar dtes)", "paginas": len(ruts),
+            "filas": destino.n, "ruts_consultados": len(ruts), "ruts_sin_ficha": sin_ficha}
+    if destino.n:
+        info["columnas"] = finalizar_tabla(jsonl, salida / "json" / "clientes__por-rut.json",
+                                           salida / "csv" / "clientes__por-rut.csv")
+    info["segundos"] = round(time.time() - t0, 1)
+    return info
+
+
 def exportar_endpoint(cx: Chipax, ep: str, salida: Path, verificar_desde: int | None,
                       reanudar: bool = False, historia_desde: date = date(2015, 1, 1)) -> dict:
+    if ep == "clientes/por-rut":
+        return exportar_fichas_clientes(cx, salida)
     t0 = time.time()
     base = nombre_archivo(ep)
     jsonl = salida / "jsonl" / f"{base}.jsonl"
@@ -544,7 +596,8 @@ def main() -> None:
     for sub in ("json", "jsonl", "csv", "estado"):
         (salida / sub).mkdir(parents=True, exist_ok=True)
 
-    endpoints = args.solo or (CONFIRMADOS_CHICOS + ([] if args.sin_probables else PROBABLES) + CONFIRMADOS_PESADOS)
+    endpoints = args.solo or (CONFIRMADOS_CHICOS + DE_LA_WEB + ([] if args.sin_probables else PROBABLES)
+                              + CONFIRMADOS_PESADOS + DERIVADOS)
     cx = Chipax(app_id, secret)
     log(f"Sesión iniciada. {len(endpoints)} endpoints por revisar. Salida: {salida}")
 
