@@ -279,6 +279,23 @@ def sincronizar_todo(ruta_excel: Path):
             log.warning(f"   • {pestana}: {err}")
 
 
+def recalcular_clientes():
+    """Rehace clientes_manager / clientes_meson / clientes_proyectos con las tablas
+    clientes_compras y clientes_maestro recién cargadas (base C) más el histórico
+    congelado de la base A. Ver supabase/clientes_meson_proyectos.sql.
+    Si falla solo se registra: no debe botar el resto del pipeline."""
+    try:
+        conn = psycopg2.connect(SUPABASE_DB_URL)
+        try:
+            with conn, conn.cursor() as cur:
+                cur.execute("SELECT shg_dashboards.recalcular_clientes()")
+                log.info(f"✅ Clientes mesón/proyectos recalculados: {cur.fetchone()[0]:,} clientes")
+        finally:
+            conn.close()
+    except Exception as e:
+        log.error(f"⚠️ No se pudo recalcular clientes mesón/proyectos: {e}")
+
+
 def main():
     log.info("=" * 60)
     log.info(" CARGA MASIVA — Todas las consultas SQL → Supabase")
@@ -294,6 +311,7 @@ def main():
 
     log.info(f"Usando Excel: {ruta_excel.name}")
     sincronizar_todo(ruta_excel)
+    recalcular_clientes()
 
     log.info("✅ Carga masiva a Supabase completada.")
 

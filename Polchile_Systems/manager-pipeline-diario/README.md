@@ -20,6 +20,10 @@ y en los dashboards (`ActualizarDatos.montar({ workflow: ... })`).
 - `bulk_sync_supabase.py`, `sync_supabase.py`, `sync_nv_pendientes.py`, `sync_facturacion_periodo.py`, `sync_stock_productos.py`: cargas a Supabase.
 - `subir_a_drive.py`: Excel de Ventas Full a Google Drive (`CONFIGURAR_GOOGLE_DRIVE.md`).
 - `supabase/*.sql`: vistas y tablas de Supabase que dependen de estas cargas (se aplican a mano).
+- Clientes mesón / proyectos (dic 2026): `ConsultasSQL/Clientes_Compras.sql` y `Clientes_Maestro.sql` traen la
+  base C; al final del paso 5 `bulk_sync_supabase.py` llama a `shg_dashboards.recalcular_clientes()`, que les suma
+  el histórico congelado de la base A (`clientes_*_hist_a`, cargado una vez con `clientes_historico_a.py`) y rehace
+  `clientes_manager`, `clientes_meson` y `clientes_proyectos`. Criterios en `supabase/clientes_meson_proyectos.sql`.
 - `ejecutar_pipeline.bat`: entrada antigua del Programador de tareas de Windows (`C:\Scripts\BackupManager`); ya no se usa.
 - `requirements.txt` está en UTF-16 (se ve raro en `cat`, pip lo lee bien).
 
