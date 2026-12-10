@@ -71,6 +71,11 @@ CON_FECHA = {
     "cartolas", "pagos", "cobros",
 }
 NO_EXISTE = {400, 404, 405, 501}
+# Endpoints que sin filtro entregan solo un período reciente y que aceptan un rango de fechas
+# propio (probado con sondear_fechas.py): se recorren por ventanas desde --historia-desde.
+# flujo-caja/cartolas: sin filtro da solo la última semana; con startDate/endDate entrega el
+# rango pedido, con un tope de 500 filas por consulta.
+VENTANAS = {"flujo-caja/cartolas": ("startDate", "endDate", 500)}
 FECHA_RE = re.compile(r"^\d{4}-\d{2}-\d{2}")
 
 
@@ -364,6 +369,41 @@ def nombre_archivo(endpoint: str) -> str:
     return endpoint.replace("/", "__")
 
 
+def descargar_por_ventanas(cx: Chipax, ep: str, destino: Destino, desde: date) -> dict:
+    """Recorre el endpoint mes a mes con su par de parámetros de fecha. Si una ventana llega al
+    tope de filas del endpoint, la parte en dos hasta que quepa (o sea de un solo día)."""
+    p_desde, p_hasta, tope = VENTANAS[ep]
+    from datetime import timedelta
+
+    def fin_de_mes(d: date) -> date:
+        siguiente = date(d.year + (d.month == 12), d.month % 12 + 1, 1)
+        return siguiente - timedelta(days=1)
+
+    pendientes = []
+    d = date(desde.year, desde.month, 1)
+    hoy = date.today()
+    while d <= hoy:
+        pendientes.append((d, min(fin_de_mes(d), hoy)))
+        d = fin_de_mes(d) + timedelta(days=1)
+
+    agregadas, ventanas, al_tope = 0, 0, []
+    while pendientes:
+        a, b = pendientes.pop(0)
+        r = descargar(cx, ep, destino, {p_desde: a.isoformat(), p_hasta: b.isoformat()},
+                      etiqueta=f"{ep} {a}..{b}")
+        ventanas += 1
+        agregadas += r.get("nuevas", 0)
+        if r.get("recibidas", 0) >= tope:
+            if a < b:
+                medio = a + (b - a) // 2
+                pendientes[:0] = [(a, medio), (medio + timedelta(days=1), b)]
+                continue
+            al_tope.append(a.isoformat())
+        if r.get("nuevas"):
+            log(f"  {ep} {a}..{b}: {r['nuevas']} filas")
+    return {"ventanas": ventanas, "agregadas": agregadas, "dias_al_tope": al_tope}
+
+
 def pagina_para_retomar(cx: Chipax, ep: str, jsonl: Path, progreso: Path) -> int:
     """Página desde la que seguir un endpoint a medias (1 si no hay nada guardado)."""
     if not jsonl.exists():
@@ -385,7 +425,7 @@ def pagina_para_retomar(cx: Chipax, ep: str, jsonl: Path, progreso: Path) -> int
 
 
 def exportar_endpoint(cx: Chipax, ep: str, salida: Path, verificar_desde: int | None,
-                      reanudar: bool = False) -> dict:
+                      reanudar: bool = False, historia_desde: date = date(2015, 1, 1)) -> dict:
     t0 = time.time()
     base = nombre_archivo(ep)
     jsonl = salida / "jsonl" / f"{base}.jsonl"
@@ -399,7 +439,14 @@ def exportar_endpoint(cx: Chipax, ep: str, salida: Path, verificar_desde: int | 
     if r.get("meta"):
         info["meta_paginacion"] = r["meta"]
 
-    if verificar_desde and ep in CON_FECHA and r["estado"] == "ok" and destino.n:
+    if ep in VENTANAS and r["estado"] == "ok":
+        v = descargar_por_ventanas(cx, ep, destino, historia_desde)
+        info["por_ventanas"] = (f"{v['ventanas']} ventanas desde {historia_desde} con "
+                                f"{VENTANAS[ep][0]}/{VENTANAS[ep][1]}, +{v['agregadas']} filas")
+        if v["dias_al_tope"]:
+            info["estado"] = "incompleto (días con más filas que el tope de la API)"
+            info["dias_al_tope"] = v["dias_al_tope"]
+    elif verificar_desde and ep in CON_FECHA and r["estado"] == "ok" and destino.n:
         funciona, motivo = filtro_fecha_funciona(cx, ep)
         if funciona:
             agregadas = 0
@@ -472,8 +519,11 @@ def main() -> None:
     ap.add_argument("--sin-probables", action="store_true", help="No intentar endpoints no documentados.")
     ap.add_argument("--verificar-por-anio", type=int, metavar="AÑO",
                     help="Además baja por año desde AÑO los endpoints con fecha (si Chipax respeta el filtro) y agrega lo que falte.")
+    ap.add_argument("--historia-desde", default="2015-01-01", metavar="AAAA-MM-DD",
+                    help="Inicio de las ventanas de fechas para endpoints que solo entregan lo reciente (cartolas).")
     ap.add_argument("--sin-excel", action="store_true")
     args = ap.parse_args()
+    historia_desde = date.fromisoformat(args.historia_desde)
 
     cargar_env(args.env)
     app_id, secret = os.environ.get("CHIPAX_APP_ID"), os.environ.get("CHIPAX_SECRET")
@@ -500,6 +550,9 @@ def main() -> None:
 
     manifiesto = {"empresa": args.empresa, "inicio": datetime.now().isoformat(timespec="seconds"),
                   "base": BASE, "verificar_por_anio_desde": args.verificar_por_anio, "endpoints": {}}
+    previo = salida / "manifiesto.json"
+    if previo.exists():  # una corrida parcial (--solo) sobre la misma carpeta completa la anterior
+        manifiesto["endpoints"] = json.loads(previo.read_text(encoding="utf-8")).get("endpoints", {})
 
     for n, ep in enumerate(endpoints, 1):
         estado_ep = salida / "estado" / f"{nombre_archivo(ep)}.json"
@@ -510,7 +563,8 @@ def main() -> None:
                 log(f"[{n}/{len(endpoints)}] {ep}: ya estaba ({info['estado']}, {info.get('filas', 0)} filas)")
                 continue
         log(f"[{n}/{len(endpoints)}] {ep}: empezando")
-        info = exportar_endpoint(cx, ep, salida, args.verificar_por_anio, reanudar=bool(args.reanudar))
+        info = exportar_endpoint(cx, ep, salida, args.verificar_por_anio, reanudar=bool(args.reanudar),
+                                 historia_desde=historia_desde)
         estado_ep.write_text(json.dumps(info, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
         manifiesto["endpoints"][ep] = info
         extra = f", +{info['filas_agregadas_por_anio']} por año" if info.get("filas_agregadas_por_anio") else ""

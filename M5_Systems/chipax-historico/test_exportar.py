@@ -20,6 +20,9 @@ DTES = [{"id": i, "fechaEmision": f"{2018 + i % 8}-0{1 + i % 9}-15", "Saldo": {"
 OCULTAS = [{"id": 1000 + i, "fechaEmision": "2016-05-01"} for i in range(7)]  # solo aparecen filtrando por año
 CLIENTES = [{"id": i, "nombre": f"c{i}"} for i in range(30)]
 GASTOS = [{"id": i, "fecha": f"{2019 + i % 5}-03-01"} for i in range(120)]
+CARTOLAS = ([{"id": f"m{i}", "fecha": f"2024-03-{1 + i % 28:02d}"} for i in range(600)]      # un mes con 600
+            + [{"id": f"n{i}", "fecha": f"2025-{1 + i % 12:02d}-10"} for i in range(240)]   # 20 por mes
+            + [{"id": f"r{i}", "fecha": "2026-01-05"} for i in range(18)])
 llamadas = {"compras": 0}
 paginas_pedidas = []
 
@@ -39,6 +42,12 @@ class Fake:
         if ep == "clientes":  # ignora page y además devuelve las filas en otro orden cada vez
             import random
             return 200, random.sample(CLIENTES, len(CLIENTES))
+        if ep == "flujo-caja/cartolas":  # sin filtro: última semana; con startDate/endDate: tope 500, lo más nuevo primero
+            if "startDate" in params:
+                filas = [c for c in CARTOLAS if params["startDate"] <= c["fecha"] <= params["endDate"]]
+            else:
+                filas = CARTOLAS[-18:]
+            return 200, sorted(filas, key=lambda c: c["fecha"], reverse=True)[:500]
         if ep == "flujo-caja/init":
             return 200, {"saldo": 1}
         if ep == "compras":  # sin metadata, limit efectivo 100
@@ -87,4 +96,13 @@ print("páginas de compras pedidas al retomar:", pedidas)
 assert pedidas[0] == 1 and pedidas[1] == 2, pedidas  # sondea el tamaño y sigue en la 2
 e3 = json.load(open(out / "manifiesto.json", encoding="utf-8"))["endpoints"]
 assert e3["compras"]["filas"] == 250, e3["compras"]
+
+# Cartolas por ventanas, en la misma carpeta: el manifiesto conserva lo anterior
+sys.argv = ["x", "--empresa", "test", "--salida", str(out), "--sin-excel", "--historia-desde", "2024-01-01",
+            "--solo", "flujo-caja/cartolas"]
+ec.main()
+e4 = json.load(open(out / "manifiesto.json", encoding="utf-8"))["endpoints"]
+print("cartolas:", e4["flujo-caja/cartolas"]["estado"], e4["flujo-caja/cartolas"]["filas"], e4["flujo-caja/cartolas"]["por_ventanas"])
+assert e4["flujo-caja/cartolas"]["filas"] == len(CARTOLAS), e4["flujo-caja/cartolas"]
+assert e4["dtes"]["filas"] == 457  # no se perdió lo anterior
 print("OK", sorted(str(p.relative_to(out)) for p in out.rglob("*") if p.is_file()))

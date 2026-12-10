@@ -39,6 +39,20 @@ que no existen quedan como `no disponible` en el manifiesto. Por consola solo se
 - `filas_agregadas_por_anio` > 0 indica que la API corta la descarga sin filtro: usar esa corrida.
 - Comparar totales por mes de `dtes` (ventas) y `compras` contra el RCV del SII.
 
+## Cómo se comporta la API (corrida real de M5, 10/12/2026)
+
+- El tamaño de página es fijo (20 filas en `clientes`, 50 en `dtes`/`compras`/`gastos`, 500 en
+  cartolas): `limit`, `per_page` y similares se ignoran.
+- `fecha_desde`/`fecha_hasta` se ignoran en todos los endpoints; por eso la pasada por año se omite sola.
+- `clientes` devuelve siempre los mismos 20, desordenados, ignore la página que se pida: los datos de
+  cada cliente y proveedor vienen igual dentro de cada DTE y compra.
+- `flujo-caja/cartolas` sin filtro da solo la última semana; con `startDate`/`endDate` entrega el
+  historial, y el script lo recorre mes a mes desde `--historia-desde` (por defecto 2015-01-01).
+- Endpoints con datos en M5: cuentas-corrientes, cuentas, tipos-cuentas, lineas-negocio, monedas,
+  flujo-caja (init, categorias, cartolas), clientes, productos, honorarios, remuneraciones, impuestos,
+  empresas, dtes, notas-venta, gastos, movimientos, compras. Los demás probables no existen.
+- `sondear_paginacion.py` y `sondear_fechas.py` prueban parámetros de un endpoint (solo imprimen conteos).
+
 ## Lo que la API no entrega
 
 Los PDF/XML de los DTE (están en el SII), los adjuntos de gastos y la configuración de
