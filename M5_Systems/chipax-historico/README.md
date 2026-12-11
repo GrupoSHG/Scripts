@@ -76,3 +76,18 @@ Lo que falta se baja a mano desde `app.chipax.com`, sin cambiar nada en la cuent
 
 En M5 (11/12/2026) quedó en `<salida>/web/`: `exportables/zips` (12 zips), `exportables/documentos/{clasificacion,conciliacion}`,
 `exportables/cartolas/conciliacion` y `libros/`.
+
+## Cargar en Supabase (esquema `chipax`)
+
+1. Aplicar `supabase_chipax.sql` (SQL Editor o `supabase --workdir <wd> db query --linked -f supabase_chipax.sql`).
+2. `python cargar_supabase.py --salida <carpeta del export> --workdir <wd>`. `<wd>` es una carpeta
+   fuera del repo con `supabase/.temp/project-ref` = `ffxopvzxyeacpbtxuagu`.
+
+Queda en dos tablas, con cada registro completo en `datos` (jsonb):
+- `chipax.api_filas`: una fila por registro de la API (`endpoint`, `clave`, `fecha`);
+- `chipax.web_filas`: una fila por fila de los Excel de la web (`origen`, `archivo`, `hoja`, `fila`).
+
+Hay 4 vistas: `chipax.compras`, `ventas`, `cartolas` y `gastos`. La carga es re-ejecutable (upsert).
+
+Solo `service_role` puede leer el esquema, porque tiene sueldos y datos bancarios. Los lotes `.sql`
+llevan datos y se escriben fuera del repo.
