@@ -56,4 +56,23 @@ que no existen quedan como `no disponible` en el manifiesto. Por consola solo se
 ## Lo que la API no entrega
 
 Los PDF/XML de los DTE (están en el SII), los adjuntos de gastos y la configuración de
-conciliaciones/reglas. Eso se exporta a mano desde la web de Chipax antes de cerrar la cuenta.
+reglas. Las rutas internas de contabilidad, F29, guías y OT devuelven 404 con la llave de la API.
+
+## Complemento desde la web (con la sesión del usuario)
+
+Lo que falta se baja a mano desde `app.chipax.com`, sin cambiar nada en la cuenta:
+
+- **Exportar Datos** (`/m/exportables`), un año por vez (2023, 2024, 2025, 2026 hasta hoy), en .xlsx:
+  - Documentos: los 8 tipos (facturas de venta y compra, honorarios, boletas de terceros,
+    remuneraciones, impuestos, Previred, gastos), con *clasificación* + comentarios y otra vez
+    con *conciliación* + comentarios.
+  - Movimientos bancarios: todas las cuentas, con *conciliación* + comentarios.
+  - Cada exportación llega como zip (Chipax lo descarga solo al terminar; en Chrome queda como
+    `.tmp` en Descargas, pero es un zip completo). La lista de "Exportaciones recientes" muestra
+    solo las 10 últimas.
+- **Libros de Ventas, Compras y Honorarios** por mes: `/contabilidad/<libro>/<año>/<mes>/excel`
+  (`libro_ventas`, `libro_compras`, `libro_honorarios`). La conciliación bancaria de esa
+  sección no tiene Excel: la cubren las cartolas con conciliación.
+
+En M5 (11/12/2026) quedó en `<salida>/web/`: `exportables/zips` (12 zips), `exportables/documentos/{clasificacion,conciliacion}`,
+`exportables/cartolas/conciliacion` y `libros/`.
