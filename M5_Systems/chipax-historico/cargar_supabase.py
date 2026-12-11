@@ -16,6 +16,7 @@ import datetime as dt
 import decimal
 import json
 import secrets
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -140,7 +141,8 @@ def armar_lotes(gen, plantilla: str, carpeta: Path, prefijo: str) -> tuple[list[
 
 
 def aplicar(lote: Path, workdir: Path) -> None:
-    r = subprocess.run(["supabase", "--workdir", str(workdir), "db", "query", "--linked", "-f", str(lote)],
+    cli = shutil.which("supabase") or sys.exit("no encuentro la CLI de supabase en el PATH")
+    r = subprocess.run([cli, "--workdir", str(workdir), "db", "query", "--linked", "-f", str(lote)],
                        capture_output=True, text=True, encoding="utf-8", errors="replace")
     if r.returncode != 0 or '"error"' in r.stdout.lower():
         # el mensaje de error de Postgres no lleva datos de las filas, solo el motivo
