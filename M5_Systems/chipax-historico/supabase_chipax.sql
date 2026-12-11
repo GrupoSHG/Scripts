@@ -36,6 +36,22 @@ create table if not exists chipax.web_filas (
 );
 create index if not exists web_filas_origen on chipax.web_filas (empresa, origen);
 
+-- Archivos que Chipax guardaba en sus servidores (XML de facturas, PDF de honorarios),
+-- bajados con descargar_adjuntos.py. Contenido original, byte a byte.
+create table if not exists chipax.archivos (
+  empresa      text        not null,
+  endpoint     text        not null,              -- 'compras', 'dtes', 'honorarios'
+  id_registro  text        not null,              -- id del registro en chipax.api_filas (clave 'id:<id_registro>')
+  tipo         text        not null,              -- 'xml' o 'pdf'
+  nombre       text        not null,
+  bytes        int         not null,
+  sha256       text        not null,
+  contenido    bytea       not null,
+  cargado_el   timestamptz not null default now(),
+  primary key (empresa, endpoint, id_registro, tipo)
+);
+alter table chipax.archivos enable row level security;
+
 alter table chipax.api_filas enable row level security;
 alter table chipax.web_filas enable row level security;
 

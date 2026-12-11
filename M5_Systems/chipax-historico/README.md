@@ -91,3 +91,25 @@ Hay 4 vistas: `chipax.compras`, `ventas`, `cartolas` y `gastos`. La carga es re-
 
 Solo `service_role` puede leer el esquema, porque tiene sueldos y datos bancarios. Los lotes `.sql`
 llevan datos y se escriben fuera del repo.
+
+## Archivos guardados en Chipax (XML y PDF)
+
+`descargar_adjuntos.py --salida <carpeta> --env <.env>` baja a `<salida>/adjuntos/`:
+- los XML de las facturas de compra y de venta (`urlXmlPublica`, servidos por `manhattan.chipax.com`);
+- los PDF de honorarios (`urlPdf`, enlaces de S3 que vencen; el script los pide de nuevo a la API).
+
+`indice.csv` anota el estado de cada archivo. Algunas compras dan 404 porque Chipax no tiene su
+XML: esos se sacan del SII. Los gastos no traen adjuntos en la API.
+
+## Corte final antes de cerrar la cuenta
+
+Hay que repetir todo después del último día cargado en Chipax y antes de dar de baja la cuenta,
+para llevarse lo ingresado desde la primera exportación:
+
+1. `python exportar_chipax.py --empresa m5 --env <.env>` (carpeta nueva con la fecha del día).
+2. `python descargar_adjuntos.py --salida <carpeta nueva> --env <.env>`.
+3. Desde la web (`/m/exportables`) volver a exportar el año en curso: documentos con clasificación,
+   documentos con conciliación y cartolas con conciliación. Bajar también los libros de los meses
+   que falten. Dejar todo en `<carpeta nueva>/web/` con la misma estructura.
+4. `python cargar_supabase.py --salida <carpeta nueva> --workdir <wd>`. Como hace upsert, actualiza
+   lo que cambió y agrega lo nuevo sin duplicar.

@@ -12,6 +12,9 @@ Antes aplicar supabase_chipax.sql. Solo imprime conteos, nunca datos.
 from __future__ import annotations
 
 import argparse
+import base64
+import csv
+import hashlib
 import datetime as dt
 import decimal
 import json
@@ -99,6 +102,32 @@ def filas_web(salida: Path, empresa: str):
         wb.close()
 
 
+def filas_archivos(salida: Path, empresa: str):
+    """XML y PDF bajados con descargar_adjuntos.py (solo los que quedaron con estado ok/ya_estaba)."""
+    base = salida / "adjuntos"
+    indice = base / "indice.csv"
+    if not indice.exists():
+        return
+    with indice.open(encoding="utf-8") as fh:
+        for r in csv.DictReader(fh):
+            if r["estado"] not in ("ok", "ya_estaba"):
+                continue
+            ruta = base / r["archivo"]
+            datos = ruta.read_bytes()
+            yield r["endpoint"], {"empresa": empresa, "endpoint": r["endpoint"], "id_registro": r["id"],
+                                  "tipo": ruta.suffix.lstrip("."), "nombre": ruta.name, "bytes": len(datos),
+                                  "sha256": hashlib.sha256(datos).hexdigest(),
+                                  "b64": base64.b64encode(datos).decode("ascii")}
+
+
+SQL_ARCHIVOS = """insert into chipax.archivos (empresa, endpoint, id_registro, tipo, nombre, bytes, sha256, contenido)
+select empresa, endpoint, id_registro, tipo, nombre, bytes, sha256, decode(b64, 'base64')
+from jsonb_to_recordset({lit}::jsonb) as x(empresa text, endpoint text, id_registro text, tipo text, nombre text, bytes int, sha256 text, b64 text)
+on conflict (empresa, endpoint, id_registro, tipo) do update set nombre = excluded.nombre, bytes = excluded.bytes,
+  sha256 = excluded.sha256, contenido = excluded.contenido, cargado_el = now();
+"""
+
+
 SQL_API = """insert into chipax.api_filas (empresa, endpoint, clave, fecha, datos)
 select empresa, endpoint, clave, fecha::date, datos
 from jsonb_to_recordset({lit}::jsonb) as x(empresa text, endpoint text, clave text, fecha text, datos jsonb)
@@ -158,6 +187,7 @@ def main() -> None:
     ap.add_argument("--lotes", type=Path, help="dónde dejar los .sql (por defecto, una carpeta temporal)")
     ap.add_argument("--solo-generar", action="store_true")
     ap.add_argument("--sin-web", action="store_true")
+    ap.add_argument("--solo", choices=["api", "web", "archivos"], help="cargar solo una parte")
     a = ap.parse_args()
     if not a.solo_generar and not a.workdir:
         sys.exit("falta --workdir (o usar --solo-generar)")
@@ -166,9 +196,15 @@ def main() -> None:
     if Path(__file__).resolve().parents[2] in lotes_dir.resolve().parents:
         sys.exit("los lotes llevan datos: no pueden quedar dentro del repo")
 
-    lotes, conteo = armar_lotes(filas_api(a.salida, a.empresa), SQL_API, lotes_dir, "api")
-    print(f"API: {sum(conteo.values())} filas en {len(conteo)} endpoints, {len(lotes)} lotes")
-    if not a.sin_web and (a.salida / "web").exists():
+    lotes = []
+    if a.solo in (None, "api"):
+        lotes, conteo = armar_lotes(filas_api(a.salida, a.empresa), SQL_API, lotes_dir, "api")
+        print(f"API: {sum(conteo.values())} filas en {len(conteo)} endpoints, {len(lotes)} lotes")
+    if a.solo in (None, "archivos") and (a.salida / "adjuntos" / "indice.csv").exists():
+        la, ca = armar_lotes(filas_archivos(a.salida, a.empresa), SQL_ARCHIVOS, lotes_dir, "archivos")
+        print(f"archivos: {sum(ca.values())} ({', '.join(f'{k} {v}' for k, v in sorted(ca.items()))}), {len(la)} lotes")
+        lotes += la
+    if a.solo in (None, "web") and not a.sin_web and (a.salida / "web").exists():
         lw, cw = armar_lotes(filas_web(a.salida, a.empresa), SQL_WEB, lotes_dir, "web")
         print(f"web: {sum(cw.values())} filas ({', '.join(f'{k} {v}' for k, v in sorted(cw.items()))}), {len(lw)} lotes")
         lotes += lw
